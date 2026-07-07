@@ -361,7 +361,7 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
             out.push(ApiTool {
                 name: map_tool_name_for_oauth(&tool.name),
                 description: tool.description.clone(),
-                input_schema: tool.input_schema.clone(),
+                input_schema: anthropic_compatible_schema(&tool.input_schema),
                 cache_control: None,
             });
         }
@@ -381,7 +381,7 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
         .map(|(i, tool)| ApiTool {
             name: tool.name.clone(),
             description: tool.description.clone(),
-            input_schema: tool.input_schema.clone(),
+            input_schema: anthropic_compatible_schema(&tool.input_schema),
             cache_control: if i == len - 1 {
                 Some(CacheControlParam::ephemeral(cache_ttl_1h))
             } else {
@@ -389,6 +389,56 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
             },
         })
         .collect()
+}
+
+/// Anthropic rejects `oneOf`/`allOf`/`anyOf` at the top level of a custom
+/// tool's `input_schema` ("input_schema does not support oneOf, allOf, or
+/// anyOf at the top level"). MCP servers (e.g. gitnexus) commonly declare
+/// tools this way to express "either these params or those params". Flatten
+/// the top-level composition into a single object schema by unioning each
+/// branch's properties; nested anyOf/oneOf inside `properties` is untouched
+/// since Anthropic only restricts the top level.
+fn anthropic_compatible_schema(schema: &Value) -> Value {
+    let Value::Object(map) = schema else {
+        return schema.clone();
+    };
+
+    let mut base = map.clone();
+    let mut branches: Vec<Value> = Vec::new();
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(items)) = base.remove(key) {
+            branches.extend(items);
+        }
+    }
+    if branches.is_empty() {
+        return schema.clone();
+    }
+
+    let mut merged_properties = serde_json::Map::new();
+    if let Some(Value::Object(props)) = base.get("properties") {
+        for (k, v) in props {
+            merged_properties.insert(k.clone(), v.clone());
+        }
+    }
+    for branch in &branches {
+        if let Value::Object(branch_map) = branch
+            && let Some(Value::Object(props)) = branch_map.get("properties")
+        {
+            for (k, v) in props {
+                merged_properties.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+
+    base.insert("type".to_string(), Value::String("object".to_string()));
+    base.insert("properties".to_string(), Value::Object(merged_properties));
+    base.entry("additionalProperties")
+        .or_insert(Value::Bool(true));
+    // Branch-specific `required` sets can't be safely merged into one object
+    // schema, so drop them rather than over- or under-constrain the union.
+    base.remove("required");
+
+    Value::Object(base)
 }
 
 #[derive(Serialize, Clone)]
@@ -923,5 +973,90 @@ mod cache_prefix_invariant_tests {
             with_cache.first().copied(),
             "cache breakpoint must be on the final tool"
         );
+    }
+}
+
+#[cfg(test)]
+mod top_level_schema_composition_tests {
+    use super::*;
+
+    #[test]
+    fn flattens_top_level_any_of() {
+        // Shape mirrors MCP tools (e.g. gitnexus's api_impact) that express
+        // "either these params or those params" via a top-level anyOf, which
+        // Anthropic's API rejects outright for custom tool input_schema.
+        let schema = json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"symbol": {"type": "string"}},
+                    "required": ["symbol"]
+                },
+                {
+                    "type": "object",
+                    "properties": {"file": {"type": "string"}, "line": {"type": "integer"}},
+                    "required": ["file", "line"]
+                }
+            ]
+        });
+
+        let normalized = anthropic_compatible_schema(&schema);
+
+        assert_eq!(normalized["type"], "object");
+        assert!(normalized.get("anyOf").is_none());
+        assert!(normalized.get("oneOf").is_none());
+        assert!(normalized.get("allOf").is_none());
+        assert_eq!(normalized["properties"]["symbol"]["type"], "string");
+        assert_eq!(normalized["properties"]["file"]["type"], "string");
+        assert_eq!(normalized["properties"]["line"]["type"], "integer");
+        // Branch-specific `required` sets can't be merged safely, so they're dropped.
+        assert!(normalized.get("required").is_none());
+    }
+
+    #[test]
+    fn leaves_plain_object_schema_untouched() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "additionalProperties": false
+        });
+
+        assert_eq!(anthropic_compatible_schema(&schema), schema);
+    }
+
+    #[test]
+    fn leaves_nested_any_of_untouched() {
+        // Anthropic only restricts the *top level*; anyOf nested inside a
+        // property is fine and must survive unchanged.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "anyOf": [{"type": "string"}, {"type": "integer"}]
+                }
+            }
+        });
+
+        assert_eq!(anthropic_compatible_schema(&schema), schema);
+    }
+
+    #[test]
+    fn format_tools_non_oauth_sanitizes_top_level_any_of() {
+        let tools = vec![ToolDefinition {
+            name: "mcp__gitnexus__api_impact".to_string(),
+            description: "impact analysis".to_string(),
+            input_schema: json!({
+                "anyOf": [
+                    {"type": "object", "properties": {"symbol": {"type": "string"}}},
+                    {"type": "object", "properties": {"file": {"type": "string"}}}
+                ]
+            }),
+        }];
+
+        let out = format_tools(&tools, false, false);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].input_schema.get("anyOf").is_none());
+        assert_eq!(out[0].input_schema["type"], "object");
     }
 }
